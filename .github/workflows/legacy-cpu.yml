@@ -1,9 +1,12 @@
-name: Build legacy-CPU image from upstream (auto)
+name: Build legacy-CPU image from upstream (only on new version)
 
-# 每天 04:00（UTC）直接拉取上游 shy3130/tick-stock-panel 最新 main 代码，
-# 用 BACKEND_EXTRAS=legacy-cpu 构建兼容无 AVX2 老 CPU（如 Intel N5105）的镜像，
-# 推送到本账号 GHCR。fork 的 main 不需要与上游同步，零冲突、零维护。
-# 触发后也可在 Actions 页手动 workflow_dispatch 立即构建。
+# 每天 04:00 UTC 轮询上游 shy3130/tick-stock-panel 的 main HEAD sha。
+# 若该 sha 对应的镜像已推送过（GHCR 上存在 :sha-<短哈希> tag）→ 立即跳过，零构建。
+# 若上游有新提交（即发了新版）→ 用 BACKEND_EXTRAS=legacy-cpu 构建兼容无 AVX2
+# 老 CPU（如 Intel N5105）的镜像并推送到本账号 GHCR。
+# 状态完全由 GHCR tag 承载：无需额外分支、无需状态文件、无需 contents: write。
+# 失败方向是安全的：查询失败会触发一次多余构建，但永远不会漏掉上游更新。
+# 也可在 Actions 页手动 workflow_dispatch 触发同样逻辑。
 
 on:
   schedule:
@@ -13,6 +16,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: shit6gihub/tick-stock-panel
+  UPSTREAM: shy3130/tick-stock-panel
 
 jobs:
   build:
@@ -21,21 +25,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      # 关键：直接 checkout 上游仓库，不依赖 fork 的 main 同步
-      - name: Checkout upstream latest code
-        uses: actions/checkout@v4
-        with:
-          repository: shy3130/tick-stock-panel
-          ref: main
-
-      # 与上游 docker.yml 保持一致：版本号从 frontend/package.json 派生。
-      # 仅为镜像内 VERSION 显示，失败不应阻断构建。
-      - name: Sync version from frontend/package.json
-        continue-on-error: true
-        run: python3 scripts/sync_versions.py
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Get upstream HEAD sha
+        id: upstream
+        run: |
+          SHA=$(git ls-remote https://github.com/${{ env.UPSTREAM }}.git refs/heads/main | awk '{print $1}')
+          if [ -z "$SHA" ]; then echo "Failed to resolve upstream HEAD" >&2; exit 1; fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "upstream HEAD = $SHA (${SHA:0:7})"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -44,7 +41,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Skip unless upstream has a new version
+        id: check
+        run: |
+          if docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:sha-${{ steps.upstream.outputs.short }}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "SKIP: upstream ${{ steps.upstream.outputs.short }} was already built. Nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "BUILD: new upstream version ${{ steps.upstream.outputs.short }} detected."
+          fi
+
+      - name: Checkout upstream latest code
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: main
+
+      # 与上游 docker.yml 保持一致：版本号从 frontend/package.json 派生。
+      # 仅为镜像内 VERSION 显示，失败不应阻断构建。
+      - name: Sync version from frontend/package.json
+        if: steps.check.outputs.skip != 'true'
+        continue-on-error: true
+        run: python3 scripts/sync_versions.py
+
       - name: Build and push legacy-CPU image
+        if: steps.check.outputs.skip != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -53,8 +79,11 @@ jobs:
           build-args: |
             USE_CN_MIRROR=0
             BACKEND_EXTRAS=legacy-cpu
+          labels: |
+            org.opencontainers.image.revision=${{ steps.upstream.outputs.sha }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:legacy-cpu
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.upstream.outputs.short }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
